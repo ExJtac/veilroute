@@ -4,8 +4,10 @@
 import argparse
 import asyncio
 import ipaddress
+import http.client
 import os
 import signal
+import sqlite3
 import sys
 import tomllib
 from pathlib import Path
@@ -67,12 +69,24 @@ async def stop_on_term(*args):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Authenticated IPv4 VPN and private TLS relays")
-    parser.add_argument("command", choices=("vpn-client", "vpn-server", "forward", "proxy"))
-    parser.add_argument("config", type=Path, help="Path to a local TOML configuration")
+    parser = argparse.ArgumentParser(description="Authenticated IPv4 VPN, private relays and public v3 onion access")
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name in ("vpn-client", "vpn-server", "forward", "proxy"):
+        commands.add_parser(name).add_argument("config", type=Path, help="Local TOML configuration")
+    onion = commands.add_parser("onion-get", help="Fetch a v3 HTTP(S) onion URL read from stdin")
+    state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+    onion.add_argument("--state-dir", type=Path, default=state / "veilroute/onion",
+                       help="Private directory for public relay data and persistent guard choices")
+    onion.add_argument("--max-bytes", type=int, default=8 << 20, help="Maximum response size (default 8 MiB)")
+    transport = onion.add_mutually_exclusive_group()
+    transport.add_argument("--vpn-interface", help="TUN interface in the isolated VPN namespace (default vr0)")
+    transport.add_argument("--tor-only", action="store_true", help="Use the current network for Tor without requiring a VPN")
     args = parser.parse_args()
     fd = None
     try:
+        if args.command == "onion-get":
+            from onion.client import run as onion_get
+            return onion_get(args)
         with args.config.open("rb") as config:
             settings = tomllib.load(config)
         tunnel = Tunnel(settings["tun"]) if args.command.startswith("vpn-") else None
@@ -82,7 +96,8 @@ def main():
         asyncio.run(stop_on_term(args.command, settings, args.config.resolve().parent, tunnel, fd))
     except (KeyboardInterrupt, asyncio.CancelledError):
         return 130
-    except (OSError, ValueError, KeyError, TypeError, asyncio.IncompleteReadError) as error:
+    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, http.client.HTTPException,
+            asyncio.IncompleteReadError) as error:
         detail = str(error)
         if isinstance(error, tomllib.TOMLDecodeError):
             detail = "Invalid TOML configuration"

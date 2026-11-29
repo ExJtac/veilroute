@@ -1,8 +1,10 @@
 # Veilroute
 
-Veilroute is a self-hosted, MIT-licensed privacy prototype. It uses a first-party protocol for an IPv4 VPN on Linux and for private services reached through one to four encrypted TCP hops. Its runtime uses Python 3.11 or newer, the standard library and operating-system interfaces. The VPN needs a Linux kernel with TUN and iproute2 for network setup. You supply the relay or VPN server.
+Veilroute is a free, self-hosted, MIT-licensed privacy prototype. It includes an IPv4 VPN for Linux, a relay for your own private TCP services, and a command-line client that fetches pages from public v3 `.onion` services through the VPN. You supply the VPN server. Public onion requests use the volunteer Tor network.
 
-The VPN carries authenticated IPv4 packets in TLS 1.3. In the recommended deployment, only processes in a dedicated Linux network namespace use the VPN. The namespace has one outbound interface and loses network access when the tunnel stops. The private service mode nests separate, mutually authenticated TLS sessions. Each intermediate relay accepts one configured client identity and forwards to one configured next hop. This mode serves your own private TCP services. Support for public `.onion` addresses would require a compatible implementation of [Tor's v3 onion-service protocol](https://spec.torproject.org/rend-spec/index.html).
+The VPN and relay protocols and the public onion client are written for this project. They run on Python 3.11 or newer and use system TLS. The onion client also needs OpenSSL's `libcrypto` version 3 or newer for AES, Ed25519 verification and X25519. It has no pip dependencies and runs without a Tor daemon or another VPN client. Linux VPN setup requires TUN and iproute2.
+
+The VPN carries authenticated IPv4 packets in TLS 1.3. In the setup below, applications run in a dedicated Linux network namespace. Its only outbound interface is the tunnel. The private relay mode uses one to four separate, mutually authenticated TLS sessions. Each relay accepts one configured client identity and forwards to its configured next hop.
 
 ## Create the peer identities
 
@@ -130,6 +132,30 @@ sudo ip netns exec veilroute sudo -u "#$(id -u)" env \
 
 Stop the client and the server with Ctrl-C. On the client, delete the namespace with `sudo ip netns delete veilroute` after its applications exit. Remove the resolver files you created if you retire that setup. On the server, delete the persistent interface with `sudo ip tuntap del dev vr0 mode tun` and remove any routing or firewall rules you added for this deployment. A dropped tunnel currently requires starting the client again.
 
+## Fetch a public onion page
+
+Start the VPN and allow its server to reach public Tor directory and relay IPs. Run this command from the Veilroute checkout. At the hidden prompt, paste a complete HTTP or HTTPS v3 onion URL. A successful request writes the body to the named file. The Tor Project publishes its own onion addresses. [Tor Project onion services](https://onion.torproject.org/)
+
+```sh
+umask 077
+sudo ip netns exec veilroute sudo -u "#$(id -u)" /usr/bin/python3 -BEs \
+  src/veilroute.py onion-get > response.html
+```
+
+For a public example, this retrieves the Tor Project's crawler rules. The namespace's DNS settings are unnecessary for this command. It connects to numeric directory and guard addresses and carries the onion request inside an authenticated circuit.
+
+```sh
+printf '%s\n' 'http://2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion/robots.txt' | \
+  sudo ip netns exec veilroute sudo -u "#$(id -u)" /usr/bin/python3 -BEs \
+  src/veilroute.py onion-get --max-bytes 65536 > robots.txt
+```
+
+The default requires a Linux namespace containing only loopback and the named TUN device (`vr0` by default). Use `--vpn-interface NAME` for a different TUN name. The check establishes which interfaces the process can use. The VPN setup determines who owns the tunnel and where it leads. For a Tor connection using your current network, select `--tor-only` explicitly. In that mode the directory servers and entry guard can see your network's public IP.
+
+On first use, Veilroute downloads the signed public relay directory. It requires a majority of pinned authority identities and verifies relay descriptions against their signed digests. It keeps the public directory, entry guards, and time-limited second-layer guards under `$XDG_STATE_HOME/veilroute/onion`, defaulting to `~/.local/state/veilroute/onion`. VPN and Tor-only modes have separate state files and guard selections. Use `--state-dir` for a different private directory. Reusing it keeps guard selection stable across invocations. Requested URLs, service descriptors and response bodies are kept in memory until the command exits, apart from the output you select.
+
+Veilroute checks the onion address and its signed descriptor, then authenticates the service at rendezvous before sending the HTTP request. HTTPS also verifies the service certificate and hostname. The client fetches one response with an HTTP GET, rejects redirects, and writes the body only after the complete response passes its size checks. The default limit is 8 MiB. Client-authorized services, proof-of-work prioritization, a browser interface and general SOCKS forwarding are outside the current feature set. [Tor v3 onion-service protocol](https://spec.torproject.org/rend-spec/index.html)
+
 ## Route a private service through relays
 
 For three TLS layers, deploy an entry relay, a middle relay and a service relay. Generate separate CAs and separate client credentials for each layer using the certificate procedure above. Each relay trusts the client credential for its own layer. The client verifies the IP SAN and exact certificate fingerprint for each relay. Intermediate relays forward opaque inner TLS records to their configured peer. Use different hosts and operators if the separation of those roles matters to your threat model.
@@ -166,6 +192,7 @@ The same relay topology can carry the VPN by making the last hop a `vpn-server` 
 
 - VPN traffic leaves the VPN server toward its destination. The operator can observe its egress. Use end-to-end application encryption where relevant.
 - A relay can observe its adjacent addresses, traffic sizes and timing. The final relay can see the unencrypted backend protocol. Fixed relay paths, client certificates and traffic correlation limit anonymity. The service mode has no public directory, relays selected by the network, cover traffic, or mechanism to hide a service from its final relay.
+- With the public onion client inside the VPN, the VPN operator sees connections to Tor directory servers and the entry guard. The onion service can read the HTTP request. Timing, volume, client behavior, and identifying information in a URL or request can still link activity. The client has its own TLS and circuit behavior and does not implement Tor Browser's fingerprinting defenses.
 - The VPN carries IPv4 over TCP and serves one authenticated client per listener. Packet loss can delay later traffic on the same connection. The private TCP proxy is intended for protocols such as HTTP whose responses do not require the requester to half-close first.
 - The kernel, Python runtime, TLS implementation, local host and chosen servers remain in the trust model. The code is an unaudited prototype. It provides no guarantee against a compromised device, correlation, phishing or personal information disclosure.
 
@@ -174,6 +201,8 @@ python3 -B -m unittest discover -s tests -v
 # Linux with sudo, iproute2, iptables, curl, and OpenSSL
 bash tests/test_linux_vpn.sh
 ```
+
+The Python suite runs offline. It exercises authority quorum, relay and service authentication, Tor's published rendezvous vector, guard selection, HTTP response bounds and HTTPS hostname verification. The Linux test uses real TUN devices, routing and NAT and checks connectivity after peer loss. The public example above exercises the live network and depends on current directory and service availability.
 
 ## Maintaining the public repository
 
