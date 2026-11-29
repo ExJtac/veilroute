@@ -1,0 +1,182 @@
+# Veilroute
+
+Veilroute is a self-hosted, MIT-licensed privacy prototype. It uses a first-party protocol for an IPv4 VPN on Linux and for private services reached through one to four encrypted TCP hops. Its runtime uses Python 3.11 or newer, the standard library and operating-system interfaces. The VPN needs a Linux kernel with TUN and iproute2 for network setup. You supply the relay or VPN server.
+
+The VPN carries authenticated IPv4 packets in TLS 1.3. In the recommended deployment, only processes in a dedicated Linux network namespace use the VPN. The namespace has one outbound interface and loses network access when the tunnel stops. The private service mode nests separate, mutually authenticated TLS sessions. Each intermediate relay accepts one configured client identity and forwards to one configured next hop. This mode serves your own private TCP services. Support for public `.onion` addresses would require a compatible implementation of [Tor's v3 onion-service protocol](https://spec.torproject.org/rend-spec/index.html).
+
+## Create the peer identities
+
+Run these commands in a private working directory to generate an example VPN pair. Substitute the Linux server's reachable numeric IP for `203.0.113.42`. The OpenSSL command here provisions certificates. Veilroute uses the runtime's TLS interface.
+
+```sh
+umask 077
+server_ip=203.0.113.42
+openssl req -new -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc \
+  -keyout ca.key -out ca.crt -days 365 -subj '/CN=Veilroute VPN CA' \
+  -addext 'basicConstraints=critical,CA:TRUE' \
+  -addext 'keyUsage=critical,keyCertSign,cRLSign'
+
+make_leaf() {
+  name=$1
+  usage=$2
+  san=${3:-}
+  openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc \
+    -keyout "$name.key" -out "$name.csr" -subj "/CN=$name"
+  {
+    printf 'extendedKeyUsage=%s\n' "$usage"
+    if [ -n "$san" ]; then printf 'subjectAltName=IP:%s\n' "$san"; fi
+  } | openssl x509 -req -in "$name.csr" -CA ca.crt -CAkey ca.key \
+    -CAcreateserial -days 90 -extfile /dev/stdin -out "$name.crt"
+}
+make_leaf server serverAuth "$server_ip"
+make_leaf client clientAuth
+openssl x509 -in server.crt -outform DER | openssl dgst -sha256
+openssl x509 -in client.crt -outform DER | openssl dgst -sha256
+```
+
+Save the hex fingerprint for each leaf. Transfer only the identity pair needed by each host, both halves' public fingerprints, and `ca.crt` over a trusted channel. Store `ca.key` securely outside the production hosts. Use private directories and file permissions for leaf keys and configs. To rotate a certificate, provision the replacement and update its peer's fingerprint together.
+
+## Run an IPv4 VPN
+
+Use different hosts for the normal client and server deployment. Use a private tunnel subnet that is unused on both hosts. Put each TOML file next to its certificate files, or set the certificate paths explicitly.
+
+On the server, create a persistent TUN owned by the ordinary account that runs Veilroute.
+
+```sh
+sudo ip tuntap add dev vr0 mode tun user "$(id -u)"
+sudo ip addr add 10.72.0.1/24 dev vr0
+sudo ip link set vr0 mtu 1280 up
+```
+
+`server.toml`
+
+```toml
+listen = { ip = "0.0.0.0", port = 7443 }
+
+[tls]
+ca = "ca.crt"
+cert = "server.crt"
+key = "server.key"
+client_pin_sha256 = "REPLACE_WITH_CLIENT_SHA256"
+
+[tun]
+interface = "vr0"
+client_ip = "10.72.0.2"
+```
+
+```sh
+python3 -BEs src/veilroute.py vpn-server /path/to/server.toml
+```
+
+Allow incoming TCP 7443 from the intended client in your server firewall. For an Internet-exit server, enable IPv4 forwarding and configure the gateway firewall to permit forwarding from `vr0` to the chosen WAN interface, permit established return traffic, and masquerade source `10.72.0.2/32` on the WAN interface. Deny forwarding to private or management networks unless you specifically intend to expose them. This iptables example allows one destination subnet. On a dedicated test server, replace the example WAN device and destination with the actual values and integrate these rules with the existing firewall policy.
+
+```sh
+wan=eth0
+destination=192.0.2.0/24
+sudo sysctl -w net.ipv4.ip_forward=1
+sudo iptables -N VEILROUTE_EGRESS
+sudo iptables -A VEILROUTE_EGRESS -o "$wan" -s 10.72.0.2/32 \
+  -d "$destination" -j ACCEPT
+sudo iptables -A VEILROUTE_EGRESS -j DROP
+sudo iptables -I FORWARD -i vr0 -j VEILROUTE_EGRESS
+sudo iptables -I FORWARD -i "$wan" -o vr0 -d 10.72.0.2/32 \
+  -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+sudo iptables -t nat -A POSTROUTING -o "$wan" -s 10.72.0.2/32 -j MASQUERADE
+```
+
+To allow general Internet egress, put any private and management destination denies before a broader allow in `VEILROUTE_EGRESS`. Restrict access to services hosted on the VPN server itself with its input policy.
+
+On the client, create a namespace with loopback and the TUN interface. Set a DNS resolver that the server can reach through the tunnel. Linux's `ip netns exec` bind-mounts the namespace's resolver files for commands you launch through it.
+
+```sh
+sudo ip netns add veilroute
+sudo ip -n veilroute link set lo up
+sudo ip -n veilroute tuntap add dev vr0 mode tun user "$(id -u)"
+sudo ip -n veilroute addr add 10.72.0.2/24 dev vr0
+sudo ip -n veilroute link set vr0 mtu 1280 up
+sudo ip -n veilroute route add default dev vr0
+sudo install -d -m 0755 /etc/netns/veilroute
+printf 'nameserver %s\n' YOUR_TUNNEL_REACHABLE_DNS_IPV4 | sudo tee /etc/netns/veilroute/resolv.conf
+printf 'hosts: files dns\n' | sudo tee /etc/netns/veilroute/nsswitch.conf
+```
+
+`client.toml`
+
+```toml
+first = { ip = "203.0.113.42", port = 7443 }
+
+[tun]
+interface = "vr0"
+namespace = "veilroute"
+client_ip = "10.72.0.2"
+
+[[layer]]
+ca = "ca.crt"
+cert = "client.crt"
+key = "client.key"
+verify_ip = "203.0.113.42"
+pin_sha256 = "REPLACE_WITH_SERVER_SHA256"
+```
+
+Run the client from a trusted source directory under your ordinary login. It uses `sudo` to open TUN in the existing namespace, returns to the host network namespace for TLS transport, then drops to your login user before opening the TLS session. Use this setup for standalone client processes that do their own networking. Host services, shared filesystem sockets and existing desktop browser instances can make requests outside this namespace. The example overrides the normal DNS and hosts configuration for the launched program. A resolver daemon reachable over a shared socket may still service requests on the host.
+
+```sh
+sudo /usr/bin/python3 -BEs src/veilroute.py vpn-client /path/to/client.toml
+# After "VPN peer authenticated", run an application from another terminal.
+sudo ip netns exec veilroute sudo -u "#$(id -u)" env \
+  -u http_proxy -u https_proxy -u all_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY \
+  curl --disable --noproxy '*' https://YOUR_TEST_HOST/
+```
+
+Stop the client and the server with Ctrl-C. On the client, delete the namespace with `sudo ip netns delete veilroute` after its applications exit. Remove the resolver files you created if you retire that setup. On the server, delete the persistent interface with `sudo ip tuntap del dev vr0 mode tun` and remove any routing or firewall rules you added for this deployment. A dropped tunnel currently requires starting the client again.
+
+## Route a private service through relays
+
+For three TLS layers, deploy an entry relay, a middle relay and a service relay. Generate separate CAs and separate client credentials for each layer using the certificate procedure above. Each relay trusts the client credential for its own layer. The client verifies the IP SAN and exact certificate fingerprint for each relay. Intermediate relays forward opaque inner TLS records to their configured peer. Use different hosts and operators if the separation of those roles matters to your threat model.
+
+On the entry relay, `forward.toml` can look like this.
+
+```toml
+listen = { ip = "0.0.0.0", port = 7443 }
+next = { ip = "198.51.100.43", port = 7443 }
+
+[tls]
+ca = "entry-ca.crt"
+cert = "entry.crt"
+key = "entry.key"
+client_pin_sha256 = "REPLACE_WITH_ENTRY_CLIENT_SHA256"
+```
+
+```sh
+python3 -BEs src/veilroute.py forward /path/to/forward.toml
+```
+
+Use the same command on the middle relay with its own TLS identity and the service relay's IP as `next`. Run `forward` on the service relay with its own TLS identity and an explicit backend, for example `next = { ip = "127.0.0.1", port = 8080 }`. Firewall each listener to accept connections from its intended preceding endpoint.
+
+On the client, reuse the `first` and `[[layer]]` fields from the VPN client example. Set `first` to the entry relay and include one `[[layer]]` table per relay, in order. Add `listen = { ip = "127.0.0.1", port = 9900 }` as a top-level field and omit the `[tun]` table. Veilroute opens one relay chain per local TCP connection. Send local requests to the loopback proxy.
+
+```sh
+python3 -BEs src/veilroute.py proxy /path/to/proxy.toml
+curl --disable --noproxy '*' http://127.0.0.1:9900/
+```
+
+The same relay topology can carry the VPN by making the last hop a `vpn-server` instead of a `forward` and using that server's credentials for the final layer.
+
+## Security scope and verification
+
+- VPN traffic leaves the VPN server toward its destination. The operator can observe its egress. Use end-to-end application encryption where relevant.
+- A relay can observe its adjacent addresses, traffic sizes and timing. The final relay can see the unencrypted backend protocol. Fixed relay paths, client certificates and traffic correlation limit anonymity. The service mode has no public directory, relays selected by the network, cover traffic, or mechanism to hide a service from its final relay.
+- The VPN carries IPv4 over TCP and serves one authenticated client per listener. Packet loss can delay later traffic on the same connection. The private TCP proxy is intended for protocols such as HTTP whose responses do not require the requester to half-close first.
+- The kernel, Python runtime, TLS implementation, local host and chosen servers remain in the trust model. The code is an unaudited prototype. It provides no guarantee against a compromised device, correlation, phishing or personal information disclosure.
+
+```sh
+python3 -B -m unittest discover -s tests -v
+# Linux with sudo, iproute2, iptables, curl, and OpenSSL
+bash tests/test_linux_vpn.sh
+```
+
+## Maintaining the public repository
+
+Commit and push the latest intended Veilroute source, tests and documentation to its standalone public GitHub repository under the MIT license. Identify unfinished features and state which checks ran. Keep private product code, deployment credentials, customer data and build output out of published commits.
+
+[MIT license](LICENSE)
