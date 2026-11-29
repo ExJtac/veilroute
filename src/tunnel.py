@@ -2,22 +2,44 @@
 
 import asyncio
 import ctypes
+import errno
 import fcntl
 import ipaddress
 import os
 import pwd
 import re
 import socket
+import ssl
 import struct
 import sys
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
+from time import monotonic
 
 from transport import VPN_READY, send, until_either
 
 
 CLONE_NEWNET = 0x40000000
 TUNSETIFF = 0x400454CA
+TUNSETCARRIER = 0x400454E2
 IFF_TUN_NO_PI = 0x0001 | 0x1000
+IFF_NO_CARRIER = 0x0040
+MAX_RETRY_DELAY = 30
+
+
+class TunnelError(OSError):
+    """Local device failures require operator attention."""
+
+
+def retryable_peer_loss(error):
+    if isinstance(error, (
+        asyncio.IncompleteReadError, ConnectionResetError, ConnectionRefusedError,
+        ConnectionAbortedError, BrokenPipeError, TimeoutError, ssl.SSLEOFError, ssl.SSLZeroReturnError,
+    )):
+        return True
+    if not isinstance(error, OSError) or isinstance(error, (ssl.SSLError, TunnelError)):
+        return False
+    return error.errno in {errno.ENETDOWN, errno.ENETUNREACH, errno.EHOSTUNREACH,
+                           errno.EHOSTDOWN, errno.ENETRESET, errno.ETIMEDOUT}
 
 
 def drop_sudo():
@@ -80,12 +102,40 @@ class Tunnel:
             socket.if_nametoindex(self.interface)
             fd = os.open("/dev/net/tun", os.O_RDWR | os.O_NONBLOCK)
             try:
-                request = struct.pack("16sH22x", self.interface.encode(), IFF_TUN_NO_PI)
+                request = struct.pack("16sH22x", self.interface.encode(), IFF_TUN_NO_PI | IFF_NO_CARRIER)
                 fcntl.ioctl(fd, TUNSETIFF, request)
+                self.set_carrier(fd, False)
             except BaseException:
                 os.close(fd)
                 raise
             return fd
+
+    @staticmethod
+    def set_carrier(fd, enabled):
+        try:
+            fcntl.ioctl(fd, TUNSETCARRIER, struct.pack("I", enabled))
+        except OSError as error:
+            raise TunnelError(f"Could not set Linux TUN carrier: {error.strerror}") from error
+
+    @asynccontextmanager
+    async def session(self, fd):
+        # Carrier stays down until stale packets have been discarded. Yield between
+        # batches so shutdown can interrupt draining a large configured TUN queue.
+        while True:
+            try:
+                for _ in range(128):
+                    if not os.read(fd, self.mtu + 1):
+                        raise OSError("TUN interface closed")
+            except BlockingIOError:
+                break
+            except OSError as error:
+                raise TunnelError(f"Could not drain TUN input: {error}") from error
+            await asyncio.sleep(0)
+        self.set_carrier(fd, True)
+        try:
+            yield
+        finally:
+            self.set_carrier(fd, False)
 
     def packet_allowed(self, packet, *, from_client):
         if not 20 <= len(packet) <= self.mtu or packet[0] >> 4 != 4:
@@ -103,7 +153,7 @@ class Tunnel:
             while True:
                 packet = await tun_io(fd, write=False, operation=os.read, args=(fd, self.mtu + 1))
                 if not packet:
-                    raise ConnectionError("TUN interface closed")
+                    raise TunnelError("TUN interface closed")
                 if self.packet_allowed(packet, from_client=client):
                     await send(writer, struct.pack("!H", len(packet)) + packet)
 
@@ -117,23 +167,38 @@ class Tunnel:
                     raise ConnectionError("VPN packet address or header is invalid")
                 written = await tun_io(fd, write=True, operation=os.write, args=(fd, packet))
                 if written != len(packet):
-                    raise ConnectionError("Incomplete write to TUN interface")
+                    raise TunnelError("Incomplete write to TUN interface")
 
-        await until_either(from_tun(), to_tun())
+        await until_either(from_tun(), to_tun(), retryable=retryable_peer_loss)
+
+    async def client(self, fd, chain, *, once, report):
+        delay = 1
+        while True:
+            try:
+                async with chain.connect(VPN_READY) as (reader, writer):
+                    async with self.session(fd):
+                        started = monotonic()
+                        report("VPN peer authenticated")
+                        try:
+                            await self.exchange(fd, reader, writer, client=True)
+                        finally:
+                            if monotonic() - started >= MAX_RETRY_DELAY:
+                                delay = 1
+                        raise ConnectionResetError("VPN session ended")
+            except (OSError, asyncio.IncompleteReadError) as error:
+                if once or not retryable_peer_loss(error):
+                    raise
+                detail = "peer closed the connection" if isinstance(error, asyncio.IncompleteReadError) else (
+                    error.strerror or type(error).__name__)
+                report(f"VPN offline ({detail}). Retrying in {delay}s")
+            await asyncio.sleep(delay)
+            delay = min(MAX_RETRY_DELAY, 2 * delay)
 
     def server_handler(self, fd):
         async def handle(reader, writer):
-            # Discard traffic queued for a disconnected peer before opening a new session.
-            for _ in range(512):
-                try:
-                    if not os.read(fd, self.mtu + 1):
-                        raise ConnectionError("TUN interface closed")
-                except BlockingIOError:
-                    break
-            else:
-                raise ConnectionError("TUN input queue is still busy")
-            await send(writer, VPN_READY)
-            await self.exchange(fd, reader, writer, client=False)
+            async with self.session(fd):
+                await send(writer, VPN_READY)
+                await self.exchange(fd, reader, writer, client=False)
 
         return handle
 
@@ -158,3 +223,5 @@ async def tun_io(fd, *, write, operation, args):
                 await ready
             finally:
                 unwatch(fd)
+        except OSError as error:
+            raise TunnelError(f"TUN I/O failed: {error.strerror}") from error

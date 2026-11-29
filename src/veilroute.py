@@ -13,7 +13,6 @@ import tomllib
 from pathlib import Path
 
 from transport import (
-    VPN_READY,
     Chain,
     endpoint,
     fingerprint,
@@ -22,21 +21,31 @@ from transport import (
     serve,
     tls_context,
 )
-from tunnel import Tunnel, drop_sudo
+from tunnel import Tunnel, TunnelError, drop_sudo
 
 
 async def listen_until_stopped(listen, handler, **options):
-    async with serve(listen, handler, **options) as server:
+    stopped = asyncio.get_running_loop().create_future()
+
+    async def handle(reader, writer):
+        try:
+            await handler(reader, writer)
+        except TunnelError as error:
+            # The listener owns a single TUN fd. Return local failures to its
+            # owner so main closes the device instead of accepting more sessions.
+            if not stopped.done():
+                stopped.set_exception(error)
+
+    async with serve(listen, handle, **options) as server:
         addresses = ", ".join(str(sock.getsockname()) for sock in server.sockets)
         print(f"Listening on {addresses}", file=sys.stderr, flush=True)
-        await asyncio.Future()
+        await stopped
 
 
-async def run(command, settings, directory, tunnel, fd):
+async def run(command, settings, directory, tunnel, fd, once=False):
     if command == "vpn-client":
-        async with Chain(settings, directory).connect(VPN_READY) as (reader, writer):
-            print("VPN peer authenticated", file=sys.stderr, flush=True)
-            await tunnel.exchange(fd, reader, writer, client=True)
+        await tunnel.client(fd, Chain(settings, directory), once=once,
+                            report=lambda message: print(message, file=sys.stderr, flush=True))
         return
 
     local = endpoint(settings, "listen")
@@ -72,7 +81,10 @@ def main():
     parser = argparse.ArgumentParser(description="Authenticated IPv4 VPN, private relays and public v3 onion access")
     commands = parser.add_subparsers(dest="command", required=True)
     for name in ("vpn-client", "vpn-server", "forward", "proxy"):
-        commands.add_parser(name).add_argument("config", type=Path, help="Local TOML configuration")
+        command = commands.add_parser(name)
+        command.add_argument("config", type=Path, help="Local TOML configuration")
+        if name == "vpn-client":
+            command.add_argument("--once", action="store_true", help="Exit on the first transport failure or disconnect")
     state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
     get = commands.add_parser("onion-get", help="Fetch a v3 HTTP(S) onion URL read from stdin")
     socks = commands.add_parser("onion-socks", help="Serve v3 onion TCP connections over loopback SOCKS5")
@@ -99,7 +111,8 @@ def main():
         if tunnel:
             fd = tunnel.open()
             drop_sudo()
-        asyncio.run(stop_on_term(args.command, settings, args.config.resolve().parent, tunnel, fd))
+        asyncio.run(stop_on_term(args.command, settings, args.config.resolve().parent, tunnel, fd,
+                                 getattr(args, "once", False)))
     except (KeyboardInterrupt, asyncio.CancelledError):
         return 130
     except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, http.client.HTTPException,

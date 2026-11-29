@@ -7,6 +7,7 @@ import ipaddress
 import re
 import socket
 import ssl
+import sys
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -64,6 +65,17 @@ def pinned(writer, expected):
     return hmac.compare_digest(hashlib.sha256(certificate).digest(), expected)
 
 
+def watch_tcp_peer(writer):
+    """Let the kernel detect a silent peer on each actual network hop."""
+    sock = writer.get_extra_info("socket")
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    if sys.platform == "linux":
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 15)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 5)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT, 30_000)
+
+
 @dataclass(frozen=True)
 class Layer:
     verify_ip: str
@@ -100,6 +112,8 @@ class Chain:
                 cleanup.push_async_callback(close, writer)
                 if not pinned(writer, layer.fingerprint):
                     raise ConnectionError("TLS peer certificate fingerprint mismatch")
+                if index == 0:
+                    watch_tcp_peer(writer)
                 async with asyncio.timeout(TIMEOUT):
                     expected = final_ready if index == len(self.layers) - 1 else FORWARD_READY
                     if await reader.readexactly(len(expected)) != expected:
@@ -160,10 +174,16 @@ async def duplex(left, right):
     await until_either(copy(left[0], right[1]), copy(right[0], left[1]))
 
 
-async def until_either(*directions):
+async def until_either(*directions, retryable=None):
     tasks = [asyncio.create_task(direction) for direction in directions]
     try:
         done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        if retryable is not None:
+            # An accompanying socket reset must not hide a fatal packet or device error.
+            for task in done:
+                failure = None if task.cancelled() else task.exception()
+                if failure is not None and not retryable(failure):
+                    raise failure
         for task in done:
             task.result()
     finally:
@@ -187,6 +207,8 @@ async def serve(listen, handler, context=None, client_pin=None, limit=MAX_STREAM
         task = asyncio.current_task()
         active.add(task)
         try:
+            if context is not None:
+                watch_tcp_peer(writer)
             await handler(reader, writer)
         except (OSError, asyncio.IncompleteReadError):
             pass
@@ -214,6 +236,7 @@ def forwarding(next_hop):
         async with asyncio.timeout(TIMEOUT):
             upstream = await asyncio.open_connection(*next_hop)
         try:
+            watch_tcp_peer(upstream[1])
             await send(writer, FORWARD_READY)
             await duplex((reader, writer), upstream)
         finally:

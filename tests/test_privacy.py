@@ -1,15 +1,18 @@
 import asyncio
+import errno
 import hashlib
 import ipaddress
 import shutil
+import socket
 import ssl
 import struct
 import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
+from unittest.mock import AsyncMock, Mock, call, patch
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -17,7 +20,8 @@ from transport import (
     FORWARD_READY, VPN_READY, Chain, close, endpoint, forwarding, send, serve, tls_context,
     until_either,
 )
-from tunnel import Tunnel
+from tunnel import Tunnel, TunnelError, retryable_peer_loss
+from veilroute import listen_until_stopped
 
 
 def generate(directory, ca, name, role, ip=None):
@@ -170,6 +174,148 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises((ssl.SSLError, ConnectionError)):
             async with self.chain(entry, "entry", "service").connect(VPN_READY):
                 self.fail("Injected bytes were treated as authenticated inner data")
+
+    async def test_wrong_authenticated_protocol_never_enables_vpn_or_retries(self):
+        async def wrong_protocol(reader, writer):
+            await send(writer, FORWARD_READY)
+            await reader.read()
+
+        entry = await self.start(wrong_protocol, "entry")
+        tunnel = Tunnel({"interface": "vr0", "client_ip": "10.72.0.2"})
+        report = Mock()
+        with (
+            patch.object(tunnel, "set_carrier") as carrier,
+            self.assertRaisesRegex(ConnectionError, "different Veilroute protocol"),
+        ):
+            await asyncio.wait_for(tunnel.client(-1, self.chain(entry, "entry"), once=False, report=report), 3)
+        carrier.assert_not_called()
+        report.assert_not_called()
+
+
+class RecoveryTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.tunnel = Tunnel({"interface": "vr0", "client_ip": "10.72.0.2"})
+
+    async def test_backoff_caps_resets_after_stable_session_and_preserves_trust_errors(self):
+        refused, untrusted = AsyncMock(), AsyncMock()
+        refused.__aenter__.side_effect = ConnectionRefusedError(errno.ECONNREFUSED, "refused")
+        untrusted.__aenter__.side_effect = ssl.SSLCertVerificationError("untrusted peer")
+        clock = Mock(return_value=100)
+        durations = iter((2, 35))
+
+        @asynccontextmanager
+        async def connected():
+            try:
+                yield Mock(), Mock()
+            finally:
+                clock.return_value += 40  # Slow transport cleanup is outside the session.
+
+        async def exchange(*args, **kwargs):
+            clock.return_value += next(durations)
+            raise asyncio.IncompleteReadError(b"partial old frame", 24)
+
+        chain = Mock()
+        chain.connect.side_effect = [refused] * 7 + [connected(), connected(), untrusted]
+        with (
+            patch("tunnel.asyncio.sleep", new_callable=AsyncMock) as sleep,
+            patch("tunnel.monotonic", clock),
+            patch("tunnel.os.read", side_effect=BlockingIOError),
+            patch.object(self.tunnel, "set_carrier") as carrier,
+            patch.object(self.tunnel, "exchange", exchange),
+            self.assertRaises(ssl.SSLCertVerificationError),
+        ):
+            await self.tunnel.client(87, chain, once=False, report=Mock())
+        self.assertEqual(sleep.await_args_list, [call(n) for n in (1, 2, 4, 8, 16, 30, 30, 30, 1)])
+        self.assertEqual(chain.connect.call_args_list, [call(VPN_READY)] * 10)
+        self.assertEqual(carrier.call_args_list, [call(87, True), call(87, False)] * 2)
+
+    async def test_stop_during_backoff_does_not_reconnect(self):
+        offline = asyncio.Event()
+        refused = AsyncMock()
+        refused.__aenter__.side_effect = ConnectionRefusedError()
+        chain = Mock()
+        chain.connect.return_value = refused
+        task = asyncio.create_task(self.tunnel.client(-1, chain, once=False, report=lambda _: offline.set()))
+        await asyncio.wait_for(offline.wait(), 2)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        chain.connect.assert_called_once_with(VPN_READY)
+
+    async def test_cancellation_drops_carrier_before_transport_cleanup(self):
+        active = asyncio.Event()
+        events = []
+
+        @asynccontextmanager
+        async def transport(ready):
+            try:
+                yield Mock(), Mock()
+            finally:
+                events.append("TLS closed")
+
+        async def exchange(*args, **kwargs):
+            active.set()
+            await asyncio.Future()
+
+        with (
+            patch("tunnel.os.read", side_effect=[b"stale"] * 600 + [BlockingIOError()]) as drain,
+            patch.object(self.tunnel, "set_carrier", side_effect=lambda fd, value: events.append(value)),
+            patch.object(self.tunnel, "exchange", exchange),
+        ):
+            task = asyncio.create_task(self.tunnel.client(87, Mock(connect=transport), once=False, report=Mock()))
+            await asyncio.wait_for(active.wait(), 2)
+            self.assertEqual(drain.call_count, 601)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        self.assertEqual(events, [True, False, "TLS closed"])
+
+    async def test_malformed_peer_frame_ends_session_without_retry(self):
+        reader = asyncio.StreamReader()
+        reader.feed_data(b"\xff\xff")
+        connection = AsyncMock()
+        connection.__aenter__.return_value = (reader, Mock())
+        chain = Mock()
+        chain.connect.return_value = connection
+        left, right = socket.socketpair(type=socket.SOCK_DGRAM)
+        with left, right, patch.object(self.tunnel, "set_carrier") as carrier:
+            left.setblocking(False)
+            fd = left.fileno()
+            with self.assertRaisesRegex(ConnectionError, "Invalid VPN packet length"):
+                await asyncio.wait_for(self.tunnel.client(fd, chain, once=False, report=Mock()), 2)
+        self.assertEqual(carrier.call_args_list, [call(fd, True), call(fd, False)])
+        chain.connect.assert_called_once_with(VPN_READY)
+
+    async def test_fatal_device_failure_takes_priority_over_peer_loss(self):
+        async def fail(error):
+            raise error
+
+        with self.assertRaises(TunnelError):
+            await until_either(fail(ConnectionResetError()), fail(TunnelError(errno.ENETDOWN, "device error")),
+                               retryable=retryable_peer_loss)
+
+    async def test_device_failure_terminates_listener(self):
+        bound = asyncio.get_running_loop().create_future()
+
+        @asynccontextmanager
+        async def observe(*args, **kwargs):
+            async with serve(*args, **kwargs) as server:
+                bound.set_result(server.sockets[0].getsockname())
+                yield server
+
+        async def broken(reader, writer):
+            raise TunnelError("device unavailable")
+
+        with patch("veilroute.serve", observe), patch("veilroute.print"):
+            listener = asyncio.create_task(listen_until_stopped(("127.0.0.1", 0), broken))
+            address = await asyncio.wait_for(bound, 2)
+            reader, writer = await asyncio.open_connection(*address)
+            try:
+                with self.assertRaisesRegex(TunnelError, "device unavailable"):
+                    await asyncio.wait_for(listener, 2)
+                self.assertEqual(await asyncio.wait_for(reader.read(1), 2), b"")
+            finally:
+                await close(writer)
 
 
 class PacketTests(unittest.TestCase):

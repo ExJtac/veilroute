@@ -2,7 +2,7 @@
 
 Veilroute is a free, self-hosted, MIT-licensed privacy prototype. It includes an IPv4 VPN for Linux, a relay for your own private TCP services, and a client for public v3 `.onion` services. Applications can reach onion services through a local SOCKS5 proxy, or fetch a page with the built-in HTTP client. You supply the VPN server. Public onion connections use the volunteer Tor network.
 
-The VPN and relay protocols and the public onion client are written for this project. They run on Python 3.11 or newer and use system TLS. The onion client also needs OpenSSL's `libcrypto` version 3 or newer for AES, Ed25519 verification and X25519. It has no pip dependencies and runs without a Tor daemon or another VPN client. Linux VPN setup requires TUN and iproute2.
+The VPN and relay protocols and the public onion client are written for this project. They run on Python 3.11 or newer and use system TLS. The onion client also needs OpenSSL's `libcrypto` version 3 or newer for AES, Ed25519 verification and X25519. It has no pip dependencies and runs without a Tor daemon or another VPN client. Linux VPN setup requires iproute2 and a TUN device with carrier control.
 
 The VPN carries authenticated IPv4 packets in TLS 1.3. In the setup below, applications run in a dedicated Linux network namespace. Its only outbound interface is the tunnel. The private relay mode uses one to four separate, mutually authenticated TLS sessions. Each relay accepts one configured client identity and forwards to its configured next hop.
 
@@ -130,7 +130,13 @@ sudo ip netns exec veilroute sudo -u "#$(id -u)" env \
   curl --disable --noproxy '*' https://YOUR_TEST_HOST/
 ```
 
-Stop the client and the server with Ctrl-C. On the client, delete the namespace with `sudo ip netns delete veilroute` after its applications exit. Remove the resolver files you created if you retire that setup. On the server, delete the persistent interface with `sudo ip tuntap del dev vr0 mode tun` and remove any routing or firewall rules you added for this deployment. A dropped tunnel currently requires starting the client again.
+The client automatically reconnects if the server starts late, restarts, or becomes unreachable. Retry delays start at one second, double up to 30 seconds, and reset after a session lasts at least 30 seconds. To exit on the first connection failure or disconnect, use `vpn-client --once /path/to/client.toml`.
+
+Both VPN endpoints hold their TUN carrier down while disconnected. After authenticating the configured peer, they discard queued packets before enabling the interface. Each retry checks the configured certificates, fingerprints and protocol again. Certificate verification errors, a mismatched pin, invalid VPN frames and local device failures stop the client with a diagnostic. A peer that closes the connection silently can trigger retries. Check both ends' configured identities if that continues. Restart the process after changing its configuration or credentials.
+
+Veilroute enables TCP keepalives on its network hops. On Linux, idle probes start after 15 seconds, with five seconds between probes, a count of three, and a 30-second TCP user timeout for stalled connections. The kernel determines when a silent failure becomes visible. Applications may need to open new connections after recovery. [Linux TCP socket options](https://man7.org/linux/man-pages/man7/tcp.7.html)
+
+Stop the client and the server with Ctrl-C. On the client, delete the namespace with `sudo ip netns delete veilroute` after its applications exit. Remove the resolver files you created if you retire that setup. On the server, delete the persistent interface with `sudo ip tuntap del dev vr0 mode tun` and remove any routing or firewall rules you added for this deployment.
 
 ## Fetch a public onion page
 
@@ -225,7 +231,7 @@ python3 -B -m unittest discover -s tests -v
 bash tests/test_linux_vpn.sh
 ```
 
-The Python suite runs offline. It exercises authority quorum, relay and service authentication, Tor's published rendezvous vector, guard selection, HTTP response bounds, HTTPS hostname verification and SOCKS5 negotiation. It also transfers data through encrypted relay cells, checks both flow-control windows, and verifies that tunnel loss resets an idle application connection. The Linux test uses real TUN devices, routing and NAT and checks the SOCKS listener before and after peer loss. The public examples above depend on current directory and service availability.
+The Python suite runs offline. It exercises authority quorum, relay and service authentication, Tor's published rendezvous vector, guard selection, HTTP response bounds, HTTPS hostname verification and SOCKS5 negotiation. It also transfers data through encrypted relay cells, checks both flow-control windows, and verifies that tunnel loss resets an idle application connection. The Linux test uses real TUN devices, routing, NAT and an isolated DNS responder. It covers cold start, server restart, a silent TCP outage, DNS requests issued during disconnection, and rejection of a replacement certificate signed by the trusted CA. It waits for the kernel's idle-peer timeout. The public examples above depend on current directory and service availability.
 
 ## Maintaining the public repository
 
