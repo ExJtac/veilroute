@@ -11,7 +11,7 @@ from contextlib import closing, contextmanager
 from threading import Lock
 
 from .circuit import Link
-from .directory import load_directory, select_guards, state_database
+from .directory import load_network, state_database
 from .http import ServiceTLS, request
 from .service import Target, open_service
 
@@ -42,6 +42,7 @@ class OnionClient:
         self.report = report
         self.directory = None
         self.guards = ()
+        self.refresh_at = 0
         self.lock = Lock()
 
     def check_network(self):
@@ -49,25 +50,29 @@ class OnionClient:
             protected_namespace(self.interface)
 
     def network(self):
-        # A proxy can accept several requests during cold bootstrap. Publish the
-        # directory and matching guard choices together, once per fresh consensus.
+        # Share the directory and matching guards across concurrent proxy requests.
         with self.lock:
             self.check_network()
-            if self.directory is None or not self.directory.valid <= time.time() < self.directory.fresh:
+            if self.directory is None or not self.directory.valid <= time.time() < self.refresh_at:
                 with closing(state_database(self.state_dir, tor_only=self.interface is None)) as db:
-                    directory = load_directory(db, self.report)
-                    guards = select_guards(db, directory)
+                    directory, guards = load_network(db, self.report)
+                now = time.time()
+                directory.require_valid(now)
+                # Share one refresh attempt across requests during a directory outage.
+                self.refresh_at = directory.fresh if now < directory.fresh else min(now + 60, directory.until)
                 self.directory, self.guards = directory, guards
             return self.directory, self.guards
 
     @contextmanager
     def connect(self, target):
         directory, candidates = self.network()
-        deadline = time.monotonic() + 180
+        start = time.monotonic()
+        request_deadline = start + 180
+        setup_deadline = min(request_deadline, start + (directory.until - time.time()))
         last_error = None
         for guard in candidates:
             try:
-                link = Link(guard, deadline)
+                link = Link(guard, setup_deadline)
                 break
             except (OSError, ValueError) as failure:
                 last_error = failure
@@ -76,6 +81,9 @@ class OnionClient:
         with closing(link), open_service(link, directory, target, self.report) as stream:
             try:
                 self.check_network()
+                directory.require_valid(time.time())
+                # A stream authenticated in time keeps its normal application deadline.
+                link.deadline = request_deadline
                 yield stream
             except (OSError, ValueError):
                 link.close()

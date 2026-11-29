@@ -14,6 +14,8 @@ import threading
 import time
 import unittest
 from contextlib import closing, contextmanager, nullcontext
+from datetime import datetime, timezone
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -258,7 +260,7 @@ class AuthorityTests(unittest.TestCase):
         cls.header = (b"network-status-version 3 microdesc\nvote-status consensus\n"
                       b"valid-after 2026-11-28 21:00:00\nfresh-until 2026-11-28 23:00:00\n"
                       b"valid-until 2026-11-29 02:00:00\ndirectory-footer\n")
-        cls.certs, cls.votes, cls.trusted = [], [], {}
+        cls.certs, cls.signers, cls.trusted = [], [], {}
 
         def keypair(stem):
             private = stem + ".pem"
@@ -277,18 +279,22 @@ class AuthorityTests(unittest.TestCase):
             master, master_sign = keypair(f"identity-{i}")
             signer, relay_sign = keypair(f"signer-{i}")
             identity = hashlib.sha1(master).hexdigest().upper()
-            cls.trusted[identity] = None
+            cls.trusted[identity] = ("127.0.0.1", 8000+i)
             cert = (b"dir-key-certificate-version 3\nfingerprint " + identity.encode() +
                     b"\ndir-key-published 2026-11-01 00:00:00\ndir-key-expires 2026-12-01 00:00:00\n"
                     b"dir-identity-key\n" + pem(b"RSA PUBLIC KEY", master) + b"dir-signing-key\n" +
                     pem(b"RSA PUBLIC KEY", signer) + b"dir-key-crosscert\n" +
                     pem(b"ID SIGNATURE", relay_sign(bytes.fromhex(identity))) + b"dir-key-certification\n")
             cls.certs.append(cert + pem(b"SIGNATURE", master_sign(hashlib.sha1(cert).digest())))
-            prefix = b"directory-signature "
-            digest = hashlib.sha256(cls.header + prefix).digest()
-            cls.votes.append(prefix + b"sha256 " + identity.encode() + b" " +
-                             hashlib.sha1(signer).hexdigest().upper().encode() + b"\n" +
-                             pem(b"SIGNATURE", relay_sign(digest)))
+            cls.signers.append((identity.encode(), hashlib.sha1(signer).hexdigest().upper().encode(), relay_sign))
+        cls.votes = cls.signatures(cls.header)
+
+    @classmethod
+    def signatures(cls, header):
+        prefix = b"directory-signature "
+        digest = hashlib.sha256(header + prefix).digest()
+        return [prefix + b"sha256 " + identity + b" " + fingerprint + b"\n" + pem(b"SIGNATURE", sign(digest))
+                for identity, fingerprint, sign in cls.signers]
 
     def test_majority_requires_distinct_pinned_signers_and_fresh_signed_content(self):
         def verify(header, votes, certs=None, now=None):
@@ -305,6 +311,144 @@ class AuthorityTests(unittest.TestCase):
         ]:
             with self.assertRaises(ValueError):
                 verify(header, votes, certs, now)
+
+    def public_documents(self, start, *, first_relay=1, count=10, protocols=b"Link=4"):
+        def timestamp(stamp):
+            return datetime.fromtimestamp(stamp, timezone.utc).strftime("%Y-%m-%d %H:%M:%S").encode()
+
+        header = (b"network-status-version 3 microdesc\nvote-status consensus\nvalid-after " + timestamp(start)
+                  + b"\nfresh-until " + timestamp(start+3600) + b"\nvalid-until " + timestamp(start+10800)
+                  + b"\nrequired-client-protocols " + protocols + b"\nparams circwindow=1000\n")
+        rows, descriptions = [], []
+        for node in map(relay, range(first_relay, first_relay + count)):
+            body = (b"onion-key\nfixture\nid ed25519 " + base64.b64encode(node.ed)
+                    + b"\nntor-onion-key " + base64.b64encode(node.ntor) + b"\n")
+            descriptions.append(body)
+            rows.append(b"r fixture " + base64.b64encode(node.identity) + b" " + timestamp(start) + b" "
+                        + node.ip.encode() + b" 9001 0\nm " + base64.b64encode(hashlib.sha256(body).digest())
+                        + b"\ns Fast Guard HSDir Running Stable Valid\npr Relay=4\nw Bandwidth=100\n")
+        header += b"".join(rows) + b"directory-footer\nbandwidth-weights Wgg=10000 Wmg=10000\n"
+        return header + b"".join(self.signatures(header)), b"".join(descriptions)
+
+    def initialize_cache(self):
+        self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.db = self.enterContext(closing(directory.state_database(self.folder)))
+        real_verifier = partial(directory.verify_consensus, trusted=self.trusted)
+        self.enterContext(patch.object(directory, "verify_consensus", real_verifier))
+        self.enterContext(patch.object(directory, "AUTHORITIES", self.trusted))
+        self.clock = self.enterContext(patch.object(directory.time, "time", return_value=self.now + 1))
+        self.published = self.public_documents(self.now)
+        self.fetch = self.enterContext(patch.object(directory, "fetch", side_effect=self.serve_public))
+        self.report = Mock()
+        info, entries = directory.load_network(self.db, self.report)
+        self.assertEqual((info.valid, len(entries), len(info.vanguards)), (self.now, 3, 4))
+        self.fetch.reset_mock()
+        return info, entries
+
+    def serve_public(self, peer, path, limit):
+        if path == "/tor/status-vote/current/consensus-microdesc":
+            return self.published[0]
+        if path == "/tor/keys/all":
+            return b"".join(self.certs)
+        self.assertTrue(path.startswith("/tor/micro/d/"))
+        return self.published[1]
+
+    def test_refresh_outage_preserves_verified_cache_until_exact_expiry(self):
+        original, entries = self.initialize_cache()
+        self.fetch.side_effect = OSError("directory offline")
+        self.assertEqual(directory.load_network(self.db, self.report)[1], entries)
+        self.fetch.assert_not_called()
+        self.clock.return_value = original.fresh
+        saved, saved_entries = directory.load_network(self.db, self.report)
+        self.assertEqual((saved.valid, saved_entries, saved.vanguards), (original.valid, entries, original.vanguards))
+        self.assertEqual(self.fetch.call_count, len(self.trusted))
+        self.clock.return_value = original.until
+        with self.assertRaises(directory.DirectoryUnavailable):
+            directory.load_network(self.db, self.report)
+        self.published = self.public_documents(original.until)
+        self.fetch.side_effect = self.serve_public
+        self.assertEqual(directory.load_network(self.db, self.report)[0].valid, original.until)
+
+    def test_cached_consensus_cannot_roll_back_or_publish_partial_replacement(self):
+        original, entries = self.initialize_cache()
+        original_document = self.published[0]
+        self.clock.return_value = original.fresh + 1
+        self.published = self.public_documents(original.valid - 3600, first_relay=21)
+        self.assertEqual(directory.load_network(self.db, self.report)[1], entries)
+        self.assertEqual(directory.saved_documents(self.db)["consensus"], original_document)
+        next_document, bodies = self.public_documents(original.fresh, first_relay=31)
+        self.published = next_document, b""
+        self.assertEqual(directory.load_network(self.db, self.report)[0].valid, original.valid)
+        self.assertEqual(directory.saved_documents(self.db)["consensus"], original_document)
+        self.published = next_document, bodies
+        updated, new_entries = directory.load_network(self.db, self.report)
+        self.assertEqual(updated.valid, original.fresh)
+        self.assertTrue(all(node.identity in updated.relays for node in new_entries))
+        self.assertEqual(directory.saved_documents(self.db)["consensus"], next_document)
+
+    def test_refresh_retains_capability_checks_and_rejects_damaged_cache(self):
+        original, _ = self.initialize_cache()
+        self.clock.return_value = original.fresh + 1
+        self.published = self.public_documents(original.fresh, protocols=b"Link=6")
+        with self.assertRaisesRegex(ValueError, "does not implement"):
+            directory.load_network(self.db, self.report)
+        self.fetch.side_effect = OSError("directory offline")
+        with self.db:
+            self.db.execute("UPDATE micro SET body=? WHERE rowid=(SELECT min(rowid) FROM micro)", (b"incomplete",))
+        with self.assertRaisesRegex(directory.DirectoryUnavailable, "Incomplete"):
+            directory.load_network(self.db, self.report)
+        with self.db:
+            self.db.execute("UPDATE metadata SET value=? WHERE name='certs'", (b"",))
+        with self.assertRaisesRegex(directory.DirectoryUnavailable, "majority"):
+            directory.load_network(self.db, self.report)
+
+    def test_unusable_guard_set_rolls_back_the_whole_directory_update(self):
+        original, entries = self.initialize_cache()
+        saved = self.published[0]
+        self.clock.return_value = original.fresh + 1
+        self.published = self.public_documents(original.fresh, first_relay=41, count=1)
+        with self.assertRaisesRegex(ValueError, "No eligible independent relay"):
+            directory.load_network(self.db, self.report)
+        self.fetch.side_effect = OSError("directory offline")
+        with closing(directory.state_database(self.folder)) as restarted:
+            self.assertEqual(directory.saved_documents(restarted)["consensus"], saved)
+            info, guards = directory.load_network(restarted, self.report)
+        self.assertEqual((info.valid, guards, info.vanguards), (original.valid, entries, original.vanguards))
+
+    def test_expiration_during_refresh_stops_before_using_existing_guards(self):
+        original, _ = self.initialize_cache()
+        self.clock.return_value = original.until - 1
+
+        def offline(*args):
+            self.clock.return_value = original.until
+            raise OSError("directory offline")
+
+        self.fetch.side_effect = offline
+        with self.assertRaisesRegex(ValueError, "validity period"):
+            directory.load_network(self.db, self.report)
+
+    def test_concurrent_refresh_returns_newer_committed_directory_and_matching_guards(self):
+        original, _ = self.initialize_cache()
+        self.clock.return_value = original.fresh + 1
+        intermediate = self.public_documents(original.valid + 1800, first_relay=21)
+        newest = self.public_documents(original.fresh, first_relay=41)
+        observed = []
+
+        def slow_mirror(peer, path, limit):
+            if not observed:
+                self.published = newest
+                with closing(directory.state_database(self.folder)) as second, patch.object(
+                    directory, "fetch", side_effect=self.serve_public
+                ):
+                    observed.append(directory.load_network(second, self.report))
+                self.published = intermediate
+            return self.serve_public(peer, path, limit)
+
+        self.fetch.side_effect = slow_mirror
+        info, entries = directory.load_network(self.db, self.report)
+        newest_info, newest_entries = observed[0]
+        self.assertEqual((info.valid, entries, info.vanguards), (original.fresh, newest_entries, newest_info.vanguards))
+        self.assertEqual(directory.saved_documents(self.db)["consensus"], newest[0])
 
 
 class DescriptorAndTLSTests(unittest.TestCase):

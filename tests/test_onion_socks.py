@@ -42,6 +42,11 @@ def connect_request(host=ONION, port=443, cmd=1, atyp=3):
     return bytes([5, cmd, 0, atyp]) + value + struct.pack("!H", port)
 
 
+def directory_for_period(valid, fresh, until):
+    header = b"required-client-protocols Link=4\nparams circwindow=1000\nbandwidth-weights Wgg=10000\n"
+    return directory.Directory(header, (valid, fresh, until))
+
+
 @contextmanager
 def proxy(connect, **options):
     with socks.Server(0, connect, **options) as server:
@@ -314,12 +319,14 @@ class SocksTests(unittest.TestCase):
             with patch("onion.client.os.geteuid", return_value=1000):
                 client = OnionClient(args, Mock())
             now = time.time()
-            first = SimpleNamespace(valid=now-10, fresh=now+3600)
-            second = SimpleNamespace(valid=now-5, fresh=now+3700)
+            first = directory_for_period(now-10, now+3600, now+7200)
+            second = directory_for_period(now+3600, now+7200, now+10800)
             results = []
-            with patch("onion.client.protected_namespace") as check, \
-                 patch("onion.client.load_directory", side_effect=[first, second]) as load, \
-                 patch("onion.client.select_guards", side_effect=[("a",), ("b",)]):
+            with (
+                patch("onion.client.protected_namespace") as check,
+                patch("onion.client.time.time", return_value=now) as clock,
+                patch("onion.client.load_network", side_effect=[(first, ("a",)), (first, ("a",)), (second, ("b",))]) as load,
+            ):
                 workers = [threading.Thread(target=lambda: results.append(client.network())) for _ in range(4)]
                 for worker in workers:
                     worker.start()
@@ -327,10 +334,64 @@ class SocksTests(unittest.TestCase):
                     worker.join(3)
                 self.assertEqual(results, [(first, ("a",))] * 4)
                 self.assertEqual(load.call_count, 1)
-                first.fresh = now - 1
+                clock.return_value = first.fresh
+                self.assertEqual(client.network(), (first, ("a",)))
+                clock.return_value += 59
+                self.assertEqual(client.network(), (first, ("a",)))
+                self.assertEqual(load.call_count, 2)
+                clock.return_value += 1
                 self.assertEqual(client.network(), (second, ("b",)))
                 check.side_effect = ConnectionError("VPN tunnel is down")
                 with self.assertRaises(ConnectionError):
                     client.network()
+                self.assertEqual(load.call_count, 3)
+                self.assertEqual(check.call_count, 8)
+
+    def test_directory_retry_never_extends_past_signed_expiration(self):
+        with tempfile.TemporaryDirectory() as folder:
+            args = SimpleNamespace(tor_only=True, state_dir=Path(folder))
+            info = directory_for_period(100, 160, 200)
+            with (
+                patch("onion.client.os.geteuid", return_value=1000),
+                patch("onion.client.time.time", return_value=190) as clock,
+                patch("onion.client.load_network", side_effect=[(info, ()), OSError("offline")]) as load,
+            ):
+                client = OnionClient(args, Mock())
+                self.assertEqual(client.network(), (info, ()))
+                clock.return_value = 199
+                self.assertEqual(client.network(), (info, ()))
+                clock.return_value = 200
+                with self.assertRaisesRegex(OSError, "offline"):
+                    client.network()
                 self.assertEqual(load.call_count, 2)
-                self.assertEqual(check.call_count, 6)
+
+    def test_directory_expiry_during_rendezvous_blocks_socks_success(self):
+        info = directory_for_period(100, 160, 200)
+        clock = Mock(return_value=190)
+        stream = Mock()
+        completion = 199
+
+        def rendezvous(*args):
+            clock.return_value = completion
+            return nullcontext(stream)
+
+        with (
+            patch("onion.client.os.geteuid", return_value=1000),
+            patch("onion.client.time", SimpleNamespace(time=clock, monotonic=lambda: 1000)),
+            patch("onion.client.Link") as link,
+            patch("onion.client.open_service", side_effect=rendezvous),
+        ):
+            client = OnionClient(SimpleNamespace(tor_only=True, state_dir=None), Mock())
+            with patch.object(client, "network", return_value=(info, ("guard",))):
+                with client.connect(object()) as established:
+                    self.assertIs(established, stream)
+                    self.assertEqual(link.return_value.deadline, 1180)
+                link.assert_called_once_with("guard", 1010)
+                clock.return_value = 190
+                completion = 200
+                with proxy(client.connect) as address, socket.create_connection(address, timeout=3) as app:
+                    app.sendall(GREETING + connect_request())
+                    self.assertEqual(read_exact(app, 12), b"\x05\0\x05\x01\0\x01" + bytes(6))
+                    self.assertEqual(app.recv(1), b"")
+            self.assertEqual(link.call_count, 2)
+            stream.sendall.assert_not_called()

@@ -14,7 +14,7 @@ import struct
 import time
 import zlib
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
@@ -272,6 +272,10 @@ class Directory:
             self.relays[identity] = Relay(identity, ip, port, b64(line(row, b"m"), 32), flags, bw, v6,
                                           ntor_support[advertised])
 
+    def require_valid(self, now):
+        if not self.valid <= now < self.until:
+            raise ValueError("Tor directory is outside its validity period")
+
     def choose(self, role, excluded=(), *, separate_families=False):
         candidates, weights = [], []
         identities = {r.identity for r in excluded}
@@ -353,40 +357,67 @@ def micro_batch(peer, digests):
     return matches
 
 
-def load_directory(db, notify):
-    now = int(time.time())
-    meta = dict(db.execute("SELECT name,value FROM metadata"))
-    peers = list(AUTHORITIES.values())
-    RNG.shuffle(peers)
-    bulk_peers = peers
-    try:
-        raw, certs = meta["consensus"], meta["certs"]
-        times = verify_consensus(raw, certs, now)
-        if now >= times[1]:
-            raise ValueError("Directory refresh due")
-    except (KeyError, ValueError):
-        notify("Authenticating the public Tor directory")
-        for peer in peers:
-            try:
-                raw = fetch(peer, "/tor/status-vote/current/consensus-microdesc", 12 << 20)
-                certs = fetch(peer, "/tor/keys/all", 1 << 20)
-                times = verify_consensus(raw, certs, int(time.time()))
-                bulk_peers = [peer] + [other for other in peers if other != peer]
-                break
-            except (OSError, ValueError, http.client.HTTPException, zlib.error):
-                continue
-        else:
-            raise OSError("Could not obtain a current consensus signed by a majority of Tor authorities")
-    info = Directory(raw, times)
+class DirectoryUnavailable(ConnectionError):
+    """A complete authenticated directory could not be obtained."""
+
+
+@dataclass(frozen=True)
+class Consensus:
+    document: bytes
+    certs: bytes
+    valid: int
+    fresh: int
+    until: int
+
+    @classmethod
+    def authenticate(cls, document, certs):
+        return cls(document, certs, *verify_consensus(document, certs, int(time.time())))
+
+
+def saved_documents(db):
+    return dict(db.execute("SELECT name,value FROM metadata WHERE name IN ('consensus','certs')"))
+
+
+@contextmanager
+def directory_write(db):
+    if db.in_transaction:
+        yield
+    else:
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            yield
+
+
+def refresh_consensus(cached, peers, notify):
+    if cached is not None and time.time() < cached.fresh:
+        return cached, peers
+    notify("Authenticating the public Tor directory")
+    for peer in peers:
+        try:
+            raw = fetch(peer, "/tor/status-vote/current/consensus-microdesc", 12 << 20)
+            certs = fetch(peer, "/tor/keys/all", 1 << 20)
+            candidate = Consensus.authenticate(raw, certs)
+        except (OSError, ValueError, http.client.HTTPException, zlib.error):
+            continue
+        if cached is None or candidate.valid > cached.valid:
+            # Fetch missing descriptors from the peer serving this consensus first.
+            return candidate, [peer] + [other for other in peers if other != peer]
+    if cached is not None:
+        return cached, peers
+    raise DirectoryUnavailable("Could not obtain a current consensus signed by a majority of Tor authorities")
+
+
+def hydrate_directory(db, consensus, peers, notify):
+    info = Directory(consensus.document, (consensus.valid, consensus.fresh, consensus.until))
     wanted = {r.digest for r in info.relays.values()}
     bodies = {d: b for d, b in db.execute("SELECT digest,body FROM micro")
               if d in wanted and hashlib.sha256(b).digest() == d}
     valid_cached = set(bodies)
     missing = sorted(wanted - valid_cached)
-    if missing:
+    if missing and peers:
         notify(f"Fetching {len(missing)} authenticated public relay descriptions")
     # Cache by the signed digest. Batches contain public directory data independent of the service.
-    for peer in bulk_peers:
+    for peer in peers:
         if not missing:
             break
         chunks = [missing[i:i+90] for i in range(0, len(missing), 90)]
@@ -403,36 +434,65 @@ def load_directory(db, notify):
             pass
         missing = sorted(wanted - bodies.keys())
     if missing:
-        raise ValueError("Incomplete authenticated Tor directory. Retry after directory caches synchronize")
-    if time.time() >= info.until:
-        raise ValueError("Tor directory expired during bootstrap. Retry with a current directory")
+        raise DirectoryUnavailable("Incomplete authenticated Tor directory. Retry after directory caches synchronize")
     for relay in info.relays.values():
         relay.hydrate(bodies[relay.digest])
-    with db:
-        db.execute("BEGIN IMMEDIATE")
-        current = dict(db.execute("SELECT name,value FROM metadata WHERE name IN ('consensus','certs')"))
-        if current.get("consensus") not in (None, meta.get("consensus"), raw):
-            # A concurrent fetch may have already committed a newer signed directory.
-            try:
-                newer = verify_consensus(current["consensus"], current["certs"], int(time.time()))
-            except (KeyError, ValueError):
-                pass
-            else:
-                if newer[0] >= info.valid:
-                    return info
-        cached = {row[0] for row in db.execute("SELECT digest FROM micro")}
-        db.executemany("DELETE FROM micro WHERE digest=?", ((d,) for d in cached-wanted))
-        refresh = wanted - (valid_cached & cached)
-        db.executemany("INSERT OR REPLACE INTO micro VALUES (?,?)", ((d, bodies[d]) for d in refresh))
-        db.executemany("INSERT OR REPLACE INTO metadata VALUES (?,?)", [("consensus", raw), ("certs", certs)])
-    return info
+    return info, bodies, valid_cached
+
+
+def prepare_directory(db, saved, notify):
+    try:
+        cached = Consensus.authenticate(saved["consensus"], saved["certs"])
+    except (KeyError, ValueError):
+        cached = None
+    peers = list(AUTHORITIES.values())
+    RNG.shuffle(peers)
+    chosen, peers = refresh_consensus(cached, peers, notify)
+    try:
+        info, bodies, valid_cached = hydrate_directory(db, chosen, peers, notify)
+    except DirectoryUnavailable:
+        if cached is None or chosen is cached:
+            raise
+        # A new consensus may be published before all its descriptors.
+        # Only a complete, independently verified local set can fill the gap.
+        chosen = cached
+        info, bodies, valid_cached = hydrate_directory(db, chosen, (), notify)
+    return chosen, info, bodies, valid_cached
+
+
+def load_network(db, notify):
+    while True:
+        saved = saved_documents(db)
+        try:
+            chosen, info, bodies, valid_cached = prepare_directory(db, saved, notify)
+        except DirectoryUnavailable:
+            if saved_documents(db) != saved:
+                continue
+            raise
+
+        with directory_write(db):
+            if saved_documents(db) != saved:
+                # Another process published a directory during I/O. Read its
+                # signed snapshot before choosing or changing any guards.
+                continue
+            now = time.time()
+            info.require_valid(now)
+            present = {row[0] for row in db.execute("SELECT digest FROM micro")}
+            db.executemany("DELETE FROM micro WHERE digest=?", ((d,) for d in present - bodies.keys()))
+            refresh = bodies.keys() - (valid_cached & present)
+            db.executemany("INSERT OR REPLACE INTO micro VALUES (?,?)", ((d, bodies[d]) for d in refresh))
+            if saved.get("consensus") != chosen.document or saved.get("certs") != chosen.certs:
+                db.executemany("INSERT OR REPLACE INTO metadata VALUES (?,?)",
+                               [("consensus", chosen.document), ("certs", chosen.certs)])
+            guards = select_guards(db, info)
+        if now >= chosen.fresh:
+            notify("Using the verified Tor directory within its signed validity period")
+        return info, guards
 
 
 def select_guards(db, info):
-    # Every invocation is short-lived. Share the entry and time-limited layer-two
-    # guard sets across invocations that use this state directory.
-    with db:
-        db.execute("BEGIN IMMEDIATE")
+    # Share entry and time-limited layer-two guards across clients using this database.
+    with directory_write(db):
         row = db.execute("SELECT value FROM metadata WHERE name='guards'").fetchone()
         stored = row[0].split(b" ") if row else []
         selected = []
@@ -461,4 +521,4 @@ def select_guards(db, info):
         db.execute("DELETE FROM vanguards")
         db.executemany("INSERT INTO vanguards VALUES (?,?)", ((r.identity, expiry) for r, expiry in layer))
         info.vanguards = [relay for relay, _ in layer]
-    return selected
+        return selected
