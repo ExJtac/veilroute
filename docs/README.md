@@ -179,4 +179,4 @@ bash tests/test_linux_vpn.sh
 
 Commit and push the latest intended Veilroute source, tests and documentation to its standalone public GitHub repository under the MIT license. Identify unfinished features and state which checks ran. Keep private product code, deployment credentials, customer data and build output out of published commits.
 
-[MIT license](LICENSE)
+[MIT license](../LICENSES/MIT.txt)
