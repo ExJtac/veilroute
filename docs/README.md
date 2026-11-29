@@ -1,6 +1,6 @@
 # Veilroute
 
-Veilroute is a free, self-hosted, MIT-licensed privacy prototype. It includes an IPv4 VPN for Linux, a relay for your own private TCP services, and a command-line client that fetches pages from public v3 `.onion` services through the VPN. You supply the VPN server. Public onion requests use the volunteer Tor network.
+Veilroute is a free, self-hosted, MIT-licensed privacy prototype. It includes an IPv4 VPN for Linux, a relay for your own private TCP services, and a client for public v3 `.onion` services. Applications can reach onion services through a local SOCKS5 proxy, or fetch a page with the built-in HTTP client. You supply the VPN server. Public onion connections use the volunteer Tor network.
 
 The VPN and relay protocols and the public onion client are written for this project. They run on Python 3.11 or newer and use system TLS. The onion client also needs OpenSSL's `libcrypto` version 3 or newer for AES, Ed25519 verification and X25519. It has no pip dependencies and runs without a Tor daemon or another VPN client. Linux VPN setup requires TUN and iproute2.
 
@@ -154,7 +154,30 @@ The default requires a Linux namespace containing only loopback and the named TU
 
 On first use, Veilroute downloads the signed public relay directory. It requires a majority of pinned authority identities and verifies relay descriptions against their signed digests. It keeps the public directory, entry guards, and time-limited second-layer guards under `$XDG_STATE_HOME/veilroute/onion`, defaulting to `~/.local/state/veilroute/onion`. VPN and Tor-only modes have separate state files and guard selections. Use `--state-dir` for a different private directory. Reusing it keeps guard selection stable across invocations. Requested URLs, service descriptors and response bodies are kept in memory until the command exits, apart from the output you select.
 
-Veilroute checks the onion address and its signed descriptor, then authenticates the service at rendezvous before sending the HTTP request. HTTPS also verifies the service certificate and hostname. The client fetches one response with an HTTP GET, rejects redirects, and writes the body only after the complete response passes its size checks. The default limit is 8 MiB. Client-authorized services, proof-of-work prioritization, a browser interface and general SOCKS forwarding are outside the current feature set. [Tor v3 onion-service protocol](https://spec.torproject.org/rend-spec/index.html)
+Veilroute checks the onion address and its signed descriptor, then authenticates the service at rendezvous before sending application data. For HTTPS, `onion-get` also verifies the service certificate and hostname. It fetches one response with an HTTP GET, rejects redirects, and writes the body only after the complete response passes its size checks. The default limit is 8 MiB. Client-authorized services and proof-of-work prioritization are outside the current feature set. [Tor v3 onion-service protocol](https://spec.torproject.org/rend-spec/index.html)
+
+## Connect an application to an onion service
+
+Start the VPN, then run the proxy as your ordinary account inside its network namespace. The listener binds to `127.0.0.1:9901` inside that namespace. Use `--port` to choose another local port.
+
+```sh
+sudo ip netns exec veilroute sudo -u "#$(id -u)" /usr/bin/python3 -BEs \
+  src/veilroute.py onion-socks
+```
+
+Run the application in the same namespace. Configure it to send hostnames to a SOCKS5 proxy. For curl, `socks5h` sends the hostname to Veilroute and `--noproxy ''` disables proxy bypass rules. This example exercises the complete connection with curl's normal HTTPS certificate verification.
+
+```sh
+sudo ip netns exec veilroute sudo -u "#$(id -u)" \
+  curl --disable --noproxy '' --proxy socks5h://127.0.0.1:9901 --fail \
+  https://duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion/robots.txt
+```
+
+The proxy accepts SOCKS5 TCP CONNECT requests addressed to valid v3 onion hostnames. It rejects ordinary domains, IP literals, UDP and BIND before opening an upstream connection. Each accepted stream has its own authenticated circuits. Applications handle their own application protocol, TLS and cookies. A browser can issue separate network requests through extensions, DNS or other processes. The proxy governs the connections the application sends to it. [SOCKS5 protocol](https://www.rfc-editor.org/rfc/rfc1928.html)
+
+Up to eight local connections can run at once. An idle stream expires after five minutes. A local EOF closes the Tor stream. Protocols that depend on a TCP half-close to trigger a response can therefore end early. In VPN mode the proxy checks the tunnel before accepting an upstream connection and monitors it during established sessions. A detected tunnel loss resets the application's connection. The listener stays available for use after the VPN reconnects. Stop the proxy with Ctrl-C. [Tor stream closing](https://spec.torproject.org/tor-spec/closing-streams.html)
+
+The listener uses SOCKS5 without a password. Processes that can reach its loopback socket can use it. For the optional `--tor-only` mode, this includes other accounts sharing the host network namespace.
 
 ## Route a private service through relays
 
@@ -202,7 +225,7 @@ python3 -B -m unittest discover -s tests -v
 bash tests/test_linux_vpn.sh
 ```
 
-The Python suite runs offline. It exercises authority quorum, relay and service authentication, Tor's published rendezvous vector, guard selection, HTTP response bounds and HTTPS hostname verification. The Linux test uses real TUN devices, routing and NAT and checks connectivity after peer loss. The public example above exercises the live network and depends on current directory and service availability.
+The Python suite runs offline. It exercises authority quorum, relay and service authentication, Tor's published rendezvous vector, guard selection, HTTP response bounds, HTTPS hostname verification and SOCKS5 negotiation. It also transfers data through encrypted relay cells, checks both flow-control windows, and verifies that tunnel loss resets an idle application connection. The Linux test uses real TUN devices, routing and NAT and checks the SOCKS listener before and after peer loss. The public examples above depend on current directory and service availability.
 
 ## Maintaining the public repository
 

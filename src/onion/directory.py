@@ -245,6 +245,8 @@ class Directory:
         if any(not needed <= CLIENT_CAPABILITIES.get(name, set()) for name, needed in required.items()):
             raise ValueError("The signed directory requires a Tor client capability Veilroute does not implement")
         self.params = parameters(line(data, b"params"))
+        if any(self.params.get(name, 0) > 1 for name in ("sendme_accept_min_version", "sendme_emit_min_version")):
+            raise ValueError("The signed directory requires a newer Tor flow-control acknowledgement")
         self.weights = parameters(line(data, b"bandwidth-weights"))
         self.srv = {}
         for when in (b"previous", b"current"):

@@ -73,20 +73,26 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     for name in ("vpn-client", "vpn-server", "forward", "proxy"):
         commands.add_parser(name).add_argument("config", type=Path, help="Local TOML configuration")
-    onion = commands.add_parser("onion-get", help="Fetch a v3 HTTP(S) onion URL read from stdin")
     state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
-    onion.add_argument("--state-dir", type=Path, default=state / "veilroute/onion",
-                       help="Private directory for public relay data and persistent guard choices")
-    onion.add_argument("--max-bytes", type=int, default=8 << 20, help="Maximum response size (default 8 MiB)")
-    transport = onion.add_mutually_exclusive_group()
-    transport.add_argument("--vpn-interface", help="TUN interface in the isolated VPN namespace (default vr0)")
-    transport.add_argument("--tor-only", action="store_true", help="Use the current network for Tor without requiring a VPN")
+    get = commands.add_parser("onion-get", help="Fetch a v3 HTTP(S) onion URL read from stdin")
+    socks = commands.add_parser("onion-socks", help="Serve v3 onion TCP connections over loopback SOCKS5")
+    for command in (get, socks):
+        command.add_argument("--state-dir", type=Path, default=state / "veilroute/onion",
+                             help="Private directory for public relay data and persistent guard choices")
+        transport = command.add_mutually_exclusive_group()
+        transport.add_argument("--vpn-interface", help="TUN interface in the isolated VPN namespace (default vr0)")
+        transport.add_argument("--tor-only", action="store_true", help="Use the current network for Tor without requiring a VPN")
+    get.add_argument("--max-bytes", type=int, default=8 << 20, help="Maximum response size (default 8 MiB)")
+    socks.add_argument("--port", type=int, default=9901, help="Local TCP port (default 9901, 0 selects an available port)")
     args = parser.parse_args()
     fd = None
     try:
         if args.command == "onion-get":
             from onion.client import run as onion_get
             return onion_get(args)
+        if args.command == "onion-socks":
+            from onion.socks import run as onion_socks
+            return onion_socks(args)
         with args.config.open("rb") as config:
             settings = tomllib.load(config)
         tunnel = Tunnel(settings["tun"]) if args.command.startswith("vpn-") else None

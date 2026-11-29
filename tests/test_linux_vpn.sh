@@ -20,7 +20,7 @@ stop_job() {
 }
 
 cleanup() {
-    for pid in "${client_job:-}" "${server_job:-}" "${backend_job:-}"; do
+    for pid in "${socks_job:-}" "${client_job:-}" "${server_job:-}" "${backend_job:-}"; do
         if [[ -n $pid ]]; then
             stop_job "$pid"
         fi
@@ -112,7 +112,7 @@ backend_job=$!
 await_log() {
     local log=$1 expected=$2 pid=$3
     for _ in {1..50}; do
-        if grep -q -F "$expected" "$log"; then
+        if [[ -f $log ]] && grep -q -F "$expected" "$log"; then
             return
         fi
         if ! jobs -pr | grep -Fxq "$pid"; then
@@ -138,6 +138,31 @@ sudo -n /usr/bin/python3 -BEs "$project/src/veilroute.py" vpn-client "$lab/clien
 client_job=$!
 await_log "$lab/client.log" 'VPN peer authenticated' "$client_job"
 
+# shellcheck disable=SC2024
+sudo -n ip netns exec "$client_ns" sudo -n -u "#$owner" /usr/bin/python3 -BEs \
+    "$project/src/veilroute.py" onion-socks --port 0 --state-dir "$lab/onion" > "$lab/socks.log" 2>&1 &
+socks_job=$!
+await_log "$lab/socks.log" 'Onion SOCKS5 listening' "$socks_job"
+socks_port=$(sed -n 's/^Onion SOCKS5 listening on 127\.0\.0\.1:\([0-9][0-9]*\)$/\1/p' "$lab/socks.log")
+
+check_socks_reply() {
+    sudo -n ip netns exec "$client_ns" sudo -n -u "#$owner" /usr/bin/python3 -BEs \
+        - "$socks_port" "$1" "$2" <<'PY'
+import socket
+import sys
+
+port, name, expected = sys.argv[1:]
+host = name.encode("ascii")
+with socket.create_connection(("127.0.0.1", int(port)), timeout=4) as sock, sock.makefile("rb") as reply:
+    sock.sendall(b"\x05\x01\0\x05\x01\0\x03" + bytes([len(host)]) + host + b"\0\x50")
+    assert reply.read(2) == b"\x05\0"
+    assert reply.read(10) == bytes([5, int(expected), 0, 1]) + bytes(6)
+    assert reply.read(1) == b""
+PY
+}
+check_socks_reply example.invalid 2
+test ! -e "$lab/onion"
+
 request() {
     local ns=$1 url=$2
     sudo -n ip netns exec "$ns" sudo -n -u "#$owner" \
@@ -161,4 +186,10 @@ if request "$client_ns" "$ipv4_url" >/dev/null; then
     printf '%s\n' 'Traffic remained reachable after the VPN peer stopped' >&2
     exit 1
 fi
-printf '%s\n' 'Passed real TUN traffic, routed IPv4 egress with NAT, unavailable IPv6, and peer-loss isolation'
+for _ in {1..50}; do
+    if [[ $(sudo -n ip netns exec "$client_ns" cat /sys/class/net/vr0/carrier) == 0 ]]; then break; fi
+    sleep 0.1
+done
+check_socks_reply 2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion 1
+test ! -e "$lab/onion"
+printf '%s\n' 'Passed TUN traffic, IPv4 NAT, unavailable IPv6, SOCKS name filtering and peer-loss isolation'

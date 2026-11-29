@@ -7,23 +7,45 @@ import http.client
 import re
 import secrets
 import struct
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
 from .circuit import Hop, Stream, path
 from .crypto import CTR, P, Cursor, X25519, b64, blind, certificate, ed_verify, encap, encode64, identity_point, sha3
 from .directory import RNG, Relay, line, object_after
-from .http import ServiceTLS, request
+from .http import request
 
 
 @dataclass(frozen=True)
-class Target:
+class OnionEndpoint:
     hostname: str
-    authority: str
     port: int
+    identity: bytes
+
+    @classmethod
+    def from_host(cls, host, port):
+        if not host.isascii() or not 1 <= port <= 65535:
+            raise ValueError("Invalid onion hostname or virtual port")
+        host = host.lower().removesuffix(".")
+        labels = host.split(".")
+        if (len(host) > 253 or len(labels) < 2 or labels[-1] != "onion"
+                or not re.fullmatch("[a-z2-7]{56}", labels[-2]) or
+                any(not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label) for label in labels[:-2])):
+            raise ValueError("Invalid v3 onion hostname")
+        raw = base64.b32decode(labels[-2].upper())
+        identity, check, version = raw[:32], raw[32:34], raw[34:]
+        if version != b"\x03" or check != sha3(b".onion checksum" + identity + version)[:2]:
+            raise ValueError("Invalid onion version or checksum")
+        identity_point(identity)
+        return cls(host, port, identity)
+
+
+@dataclass(frozen=True)
+class Target(OnionEndpoint):
+    authority: str
     resource: str
     tls: bool
-    identity: bytes
 
     @classmethod
     def parse(cls, url):
@@ -35,24 +57,12 @@ class Target:
             r"[A-Za-z0-9.-]+(?::[0-9]+)?", parts.netloc
         ):
             raise ValueError("Expected an HTTP or HTTPS v3 onion URL without user information")
-        host = parts.hostname.removesuffix(".") if parts.hostname else ""
-        labels = host.split(".")
-        if (len(host) > 253 or len(labels) < 2 or labels[-1] != "onion"
-                or not re.fullmatch("[a-z2-7]{56}", labels[-2]) or
-                any(not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label) for label in labels[:-2])):
-            raise ValueError("Invalid v3 onion hostname")
-        raw = base64.b32decode(labels[-2].upper())
-        identity, check, version = raw[:32], raw[32:34], raw[34:]
-        if version != b"\x03" or check != sha3(b".onion checksum" + identity + version)[:2]:
-            raise ValueError("Invalid onion version or checksum")
-        identity_point(identity)
         tls = parts.scheme == "https"
         port = parts.port if parts.port is not None else (443 if tls else 80)
-        if not 1 <= port <= 65535:
-            raise ValueError("Invalid onion service port")
-        authority = host if parts.port is None else f"{host}:{port}"
+        endpoint = OnionEndpoint.from_host(parts.hostname or "", port)
+        authority = endpoint.hostname if parts.port is None else f"{endpoint.hostname}:{port}"
         resource = (parts.path or "/") + ("?" + parts.query if parts.query else "")
-        return cls(host, authority, port, resource, tls, identity)
+        return cls(endpoint.hostname, port, endpoint.identity, authority, resource, tls)
 
 
 def decrypt_layer(ciphertext, blinded, subcredential, revision, label):
@@ -185,7 +195,8 @@ def fetch_descriptor(link, directory, target):
     raise ConnectionError(f"Could not authenticate the onion descriptor: {error}")
 
 
-def fetch_service(link, directory, target, limit, notify):
+@contextmanager
+def open_service(link, directory, target, notify):
     intros, subcredential = fetch_descriptor(link, directory, target)
     notify("Authenticated onion descriptor")
     last_error = None
@@ -193,9 +204,9 @@ def fetch_service(link, directory, target, limit, notify):
         if intro.relay.identity == link.guard.identity:
             continue
         rendezvous = directory.choose("end", (link.guard, intro.relay))
-        authenticated = False
-        try:
-            with path(link, directory, rendezvous, excluded=(intro.relay,), rendezvous=True) as circuit:
+        with ExitStack() as resources:
+            try:
+                circuit = resources.enter_context(path(link, directory, rendezvous, excluded=(intro.relay,), rendezvous=True))
                 cookie = secrets.token_bytes(20)
                 circuit.send(33, 0, cookie)
                 circuit.expect(39)
@@ -206,17 +217,13 @@ def fetch_service(link, directory, target, limit, notify):
                     if len(ack) < 3 or ack[:2] != b"\0\0":
                         raise ConnectionError("Onion introduction point declined the request")
                 circuit.hops.append(Hop(handshake.finish(circuit.expect(37)), service=True))
-                authenticated = True
-                notify("Authenticated onion service rendezvous")
-                stream = Stream(circuit, target.port)
-                if target.tls:
-                    stream = ServiceTLS(stream, target.hostname)
-                message = (f"GET {target.resource} HTTP/1.1\r\nHost: {target.authority}\r\n"
-                           "Accept-Encoding: identity\r\nConnection: close\r\n\r\n").encode("ascii")
-                return request(stream, message, limit)
-        except (OSError, ValueError) as failure:
-            if authenticated:
-                raise  # Do not replay an application request through a different introduction point.
-            last_error = failure
-            link.remaining()
+            except (OSError, ValueError) as failure:
+                last_error = failure
+                link.remaining()
+                continue
+            notify("Authenticated onion service rendezvous")
+            # Once authenticated, stream and application failures must never replay the request.
+            with closing(Stream(circuit, target.port)) as stream:
+                yield stream
+            return
     raise ConnectionError(f"Unable to complete the onion request: {last_error or 'no independent introduction point'}")

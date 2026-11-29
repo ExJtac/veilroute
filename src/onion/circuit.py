@@ -165,30 +165,34 @@ class Link:
             elif cmd not in (0, 128, 130):
                 raise ValueError("Unexpected Tor channel handshake cell")
 
+    def dispatch(self):
+        target, cmd, data = self.cell()
+        queue = self.pending.get(target)
+        if queue is not None:
+            if len(queue) >= 1024:
+                raise ValueError("Too many queued circuit cells")
+            queue.append((cmd, data))
+
     def receive(self, cid):
         queue = self.pending[cid]
         while not queue:
-            target, cmd, data = self.cell()
-            if target in self.pending:
-                other = self.pending[target]
-                if len(other) >= 1024:
-                    raise ValueError("Too many queued circuit cells")
-                other.append((cmd, data))
+            self.dispatch()
         return queue.popleft()
 
     def close(self):
+        self.broken = True
         self.sock.close()
 
 
 class Circuit:
-    def __init__(self, link):
+    def __init__(self, link, window=1000):
         self.link = link
+        self.window = max(100, min(1000, window))
         self.id = secrets.randbits(31) | 0x80000000
         while self.id in link.pending:
             self.id = secrets.randbits(31) | 0x80000000
         link.pending[self.id] = deque()
         self.hops = []
-        self.data_received = 0
 
     def extend(self, relay, specs=None):
         ntor = Ntor(relay)
@@ -217,34 +221,43 @@ class Circuit:
             body = layer.encrypt.apply(body)
         self.link.send_cell(self.id, 9 if early else 3, body)
 
+    def poll(self):
+        """Consume at most one channel cell so padding cannot stall a local writer."""
+        queue = self.link.pending[self.id]
+        if not queue:
+            self.link.dispatch()
+            if not queue:
+                return None
+        cmd, body = queue.popleft()
+        if cmd == 4:
+            raise ConnectionError("Tor relay closed the circuit")
+        if cmd != 3:
+            raise ValueError("Unexpected Tor circuit cell")
+        for index, hop in enumerate(self.hops):
+            body = hop.decrypt.apply(body)
+            if body[1:3] != b"\0\0":
+                continue
+            digest = hop.backward_hash.copy()
+            digest.update(body[:5] + bytes(4) + body[9:])
+            if not hmac.compare_digest(body[5:9], digest.digest()[:4]):
+                continue
+            hop.backward_hash = digest
+            kind = body[0]
+            if kind == 10:  # DROP, including circuit padding
+                return None
+            if index != len(self.hops)-1:
+                raise ConnectionError("Unexpected message from an intermediate relay")
+            stream = int.from_bytes(body[3:5], "big")
+            length = int.from_bytes(body[9:11], "big")
+            if length > PAYLOAD:
+                raise ValueError("Invalid Tor relay message length")
+            return kind, stream, body[11:11+length]
+        raise ValueError("Tor relay cell failed integrity verification")
+
     def next(self):
-        while True:
-            cmd, body = self.link.receive(self.id)
-            if cmd == 4:
-                raise ConnectionError("Tor relay closed the circuit")
-            if cmd != 3:
-                raise ValueError("Unexpected Tor circuit cell")
-            for index, hop in enumerate(self.hops):
-                body = hop.decrypt.apply(body)
-                if body[1:3] != b"\0\0":
-                    continue
-                digest = hop.backward_hash.copy()
-                digest.update(body[:5] + bytes(4) + body[9:])
-                if not hmac.compare_digest(body[5:9], digest.digest()[:4]):
-                    continue
-                hop.backward_hash = digest
-                kind = body[0]
-                if kind == 10:  # DROP, including circuit padding
-                    break
-                if index != len(self.hops)-1:
-                    raise ConnectionError("Unexpected message from an intermediate relay")
-                stream = int.from_bytes(body[3:5], "big")
-                length = int.from_bytes(body[9:11], "big")
-                if length > PAYLOAD:
-                    raise ValueError("Invalid Tor relay message length")
-                return kind, stream, body[11:11+length]
-            else:
-                raise ValueError("Tor relay cell failed integrity verification")
+        while (message := self.poll()) is None:
+            pass
+        return message
 
     def expect(self, expected, stream=0):
         cmd, sid, payload = self.next()
@@ -271,7 +284,7 @@ def path(link, directory, destination, specs=None, *, excluded=(), rendezvous=Fa
     if not vanguards:
         raise ValueError("No layer-two guard is available for this circuit")
     vanguard = secrets.choice(vanguards)
-    circuit = Circuit(link)
+    circuit = Circuit(link, directory.params.get("circwindow", 1000))
     try:
         circuit.extend(guard)
         circuit.extend(vanguard)
@@ -284,7 +297,7 @@ def path(link, directory, destination, specs=None, *, excluded=(), rendezvous=Fa
 
 
 class Stream:
-    """One small outbound GET per circuit, with flow control on the response."""
+    """One bidirectional stream per circuit, using Tor's fixed-window flow control."""
 
     def __init__(self, circuit, port=None):
         self.circuit = circuit
@@ -292,44 +305,94 @@ class Stream:
         self.sent = 0
         self.received = 0
         self.ended = False
+        self.stream_credit = 500
+        self.circuit_credit = circuit.window
+        self.checkpoints = deque()
+        self.pad_position = secrets.randbelow(100)
         if port is None:
             circuit.send(13, self.id, b"")  # BEGIN_DIR
         else:
             # The rendezvous service is already authenticated. Never send its name to an exit.
             circuit.send(1, self.id, f":{port}".encode() + b"\0")
-        command, stream_id, _ = circuit.next()
+        command, stream_id, payload = circuit.next()
         if (command, stream_id) == (3, self.id):
             if port is None:
                 raise ConnectionError("Tor relay declined the directory stream")
-            raise ConnectionError(f"Onion service declined virtual port {port}")
+            if payload[:1] == b"\x03":
+                raise ConnectionRefusedError(f"Onion service declined virtual port {port}")
+            if payload[:1] == b"\x07":
+                raise TimeoutError("Onion service timed out opening the requested virtual port")
+            raise ConnectionError("Onion service could not open the requested virtual port")
         if (command, stream_id) != (4, self.id):
             raise ConnectionError("Unexpected reply while opening the Tor stream")
 
-    def sendall(self, data):
-        for offset in range(0, len(data), PAYLOAD):
-            self.sent += 1
-            if self.sent >= 50:
-                raise ValueError("Onion GET exceeded its outbound request budget")
-            self.circuit.send(2, self.id, data[offset:offset+PAYLOAD])
+    @property
+    def writable_bytes(self):
+        # Reserve space for four zero bytes and a fresh unpredictable pad.
+        return min(self.stream_credit, self.circuit_credit) * (PAYLOAD - 24)
 
-    def receive(self):
+    def sendall(self, data):
+        pos = 0
+        while pos < len(data):
+            if self.ended or not self.writable_bytes:
+                raise ConnectionError("No Tor stream send credit")
+            width = PAYLOAD - 24 if self.sent % 100 == self.pad_position else PAYLOAD
+            self.circuit.send(2, self.id, data[pos:pos+width])
+            pos += width
+            self.sent += 1
+            self.stream_credit -= 1
+            self.circuit_credit -= 1
+            if self.sent % 100 == 0:
+                self.checkpoints.append(self.circuit.hops[-1].forward_hash.digest()[:20])
+                self.pad_position = secrets.randbelow(100)
+
+    def acknowledge(self, sid, data):
+        if sid == self.id and self.stream_credit <= 450:
+            self.stream_credit += 50
+            return
+        if sid == 0 and self.checkpoints and len(data) >= 23:
+            size = int.from_bytes(data[1:3], "big")
+            if (data[0] == 1 and 20 <= size <= len(data)-3
+                    and hmac.compare_digest(data[3:23], self.checkpoints[0])):
+                self.checkpoints.popleft()
+                self.circuit_credit += 100
+                return
+        raise ValueError("Unsolicited or invalid Tor flow-control acknowledgement")
+
+    def poll(self):
         if self.ended:
             return b""
-        while True:
-            cmd, sid, data = self.circuit.next()
-            if cmd == 3 and sid == self.id:
-                self.ended = True
-                if data[:1] != b"\x06":
-                    raise ConnectionError("Onion stream closed before normal completion")
-                return b""
-            if cmd != 2 or sid != self.id:
-                raise ConnectionError("Unexpected message on the onion stream")
-            self.received += 1
-            self.circuit.data_received += 1
-            if self.circuit.data_received % 100 == 0:
-                digest = self.circuit.hops[-1].backward_hash.digest()[:20]
-                self.circuit.send(5, 0, b"\x01\x00\x14" + digest)
-            if self.received % 50 == 0:
-                self.circuit.send(5, self.id, b"")
-            if data:
-                return data
+        message = self.circuit.poll()
+        if message is None:
+            return None
+        cmd, sid, data = message
+        if cmd == 5:
+            self.acknowledge(sid, data)
+            return None
+        if cmd == 3 and sid == self.id:
+            self.ended = True
+            if data[:1] != b"\x06":
+                raise ConnectionError("Onion stream closed before normal completion")
+            return b""
+        if cmd != 2 or sid != self.id:
+            raise ConnectionError("Unexpected message on the onion stream")
+        self.received += 1
+        if self.received % 100 == 0:
+            digest = self.circuit.hops[-1].backward_hash.digest()[:20]
+            self.circuit.send(5, 0, b"\x01\x00\x14" + digest)
+        if self.received % 50 == 0:
+            self.circuit.send(5, self.id, b"")
+        return data or None
+
+    def receive(self):
+        while (data := self.poll()) is None:
+            pass
+        return data
+
+    def close(self):
+        if not self.ended:
+            self.ended = True
+            try:
+                self.circuit.send(3, self.id, b"\x01")
+            except OSError:
+                pass  # The owner also destroys the circuit when the channel is usable.

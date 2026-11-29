@@ -125,10 +125,10 @@ class AddressAndStreamTests(unittest.TestCase):
 
     def test_flow_control_acknowledges_the_digest_of_the_hundredth_cell(self):
         hop = SimpleNamespace(backward_hash=hashlib.sha3_256(b"100th cell"))
-        wire = Mock(data_received=0, hops=[hop])
+        wire = Mock(window=1000, hops=[hop])
         wire.next.return_value = (4, 1, b"")
         stream = circuit.Stream(wire, 80)
-        wire.next.return_value = (2, 1, b"data")
+        wire.poll.return_value = (2, 1, b"data")
         for _ in range(100):
             self.assertEqual(stream.receive(), b"data")
         self.assertEqual([call.args for call in wire.send.call_args_list[1:]],
@@ -153,12 +153,13 @@ class AddressAndStreamTests(unittest.TestCase):
         intro_path.expect.return_value = b"\0\0\0"
         with patch.object(service, "fetch_descriptor", return_value=([intro, intro], b"S"*32)), \
              patch.object(service, "path", side_effect=[nullcontext(rend_path), nullcontext(intro_path)]), \
-             patch.object(service, "Rendezvous") as handshake, patch.object(service, "Stream"), \
-             patch.object(service, "request", side_effect=ConnectionError("HTTP error")) as send:
+             patch.object(service, "Rendezvous") as handshake, patch.object(service, "Stream") as stream:
             handshake.return_value.finish.return_value = bytes(128)
             with self.assertRaisesRegex(ConnectionError, "HTTP error"):
-                service.fetch_service(wire, info, service.Target.parse("http://" + TOR_PROJECT), 1024, Mock())
-            send.assert_called_once()
+                with service.open_service(wire, info, service.Target.parse("http://" + TOR_PROJECT), Mock()):
+                    raise ConnectionError("HTTP error")
+            stream.assert_called_once()
+            stream.return_value.close.assert_called_once()
 
 
 class ProtocolTests(unittest.TestCase):
